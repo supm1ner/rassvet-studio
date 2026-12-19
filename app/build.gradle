@@ -1,0 +1,41 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+android {
+    namespace 'xyz.rassvet.studio.mobile'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    defaultConfig {
+        applicationId 'xyz.rassvet.studio.mobile'
+        minSdk 26
+        targetSdk 35
+        versionCode 4
+        versionName '0.2.2'
+    }
+    compileOptions {
+      sourceCompatibility JavaVersion.VERSION_17
+      targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    buildTypes {
+        debug {
+            // The test APK is signed for sideloading, with the same no-log optimizer as release.
+            debuggable false
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'privacy.pro'
+        }
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'privacy.pro'
+        }
+    }
+    packaging {
+        resources { excludes += ['META-INF/LICENSE.md','META-INF/LICENSE-notice.md','META-INF/DEPENDENCIES'] }
+    }
+}
+dependencies {
+    implementation 'com.github.pedroSG94.RootEncoder:library:2.8.2'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.13.2'
+}
