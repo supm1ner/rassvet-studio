@@ -104,7 +104,7 @@ export function readProject(store){
    const custom=Array.isArray(data.customPresets)?data.customPresets.slice(0,15).filter(x=>x?.scene&&typeof x.name==='string').map(p=>({
       id:safeId(p.id),name:str(p.name,64,'Мой шаблон'),scene:normalizeScene(p.scene),
    })):[];
-   return {scenes,schoolMode:data.schoolMode===true,customPresets:custom,active:scenes.some(s=>s.id===data.active)?data.active:scenes[0].id,
+   return {scenes,schoolMode:data.schoolMode===true,twitchChat:data.twitchChat!==false,twitchCue:num(data.twitchCue,0,35,12),customPresets:custom,active:scenes.some(s=>s.id===data.active)?data.active:scenes[0].id,
      quality:Object.hasOwn(QUALITY,data.quality)?data.quality:'720p30',
      videoBitrate:num(data.videoBitrate,BITRATE.min,BITRATE.max,null),
      volume: {mic:num(data.volume?.mic,0,100,80), screen:num(data.volume?.screen,0,100,75)},

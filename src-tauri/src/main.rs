@@ -1,8 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod encoder;
+mod twitch_auth;
+mod twitch_overlays;
 
 use encoder::{Start, Status, Studio};
+use twitch_auth::{TwitchAuth, View as TwitchView};
+use twitch_overlays::{Hub as OverlayHub, OverlayView};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -77,22 +81,114 @@ async fn studio_push(request: Request<'_>, studio: State<'_, Arc<Studio>>) -> Re
 }
 
 #[tauri::command]
-async fn studio_stop(studio: State<'_, Arc<Studio>>) -> Result<Status, String> {
+async fn studio_stop(studio: State<'_, Arc<Studio>>, overlays: State<'_, Arc<OverlayHub>>) -> Result<Status, String> {
+    overlays.encoder_stop();
     let studio = Arc::clone(studio.inner());
     tauri::async_runtime::spawn_blocking(move || studio.stop())
         .await.map_err(|_| "Не удалось остановить сессию.".to_owned())
+}
+
+fn twitch_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" || !window.url().ok().as_ref().is_some_and(local_app) {
+        return Err("Вход в Twitch доступен только в локальном окне Студии.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn studio_twitch_state(window: WebviewWindow, auth: State<'_, Arc<TwitchAuth>>) -> Result<TwitchView, String> {
+    twitch_window(&window)?;
+    Ok(auth.view(Instant::now()))
+}
+
+#[tauri::command]
+async fn studio_twitch_begin(window: WebviewWindow, auth: State<'_, Arc<TwitchAuth>>, extended: bool) -> Result<TwitchView, String> {
+    twitch_window(&window)?;
+    let auth = Arc::clone(auth.inner());
+    tauri::async_runtime::spawn_blocking(move || auth.begin_with(extended, Instant::now())).await
+        .map_err(|_| "Не удалось запросить код Twitch.".to_owned())?
+}
+
+#[tauri::command]
+async fn studio_twitch_poll(window: WebviewWindow, auth: State<'_, Arc<TwitchAuth>>) -> Result<TwitchView, String> {
+    twitch_window(&window)?;
+    let auth = Arc::clone(auth.inner());
+    tauri::async_runtime::spawn_blocking(move || auth.poll(Instant::now())).await
+        .map_err(|_| "Не удалось проверить вход в Twitch.".to_owned())?
+}
+
+#[tauri::command]
+async fn studio_twitch_open(window: WebviewWindow, auth: State<'_, Arc<TwitchAuth>>) -> Result<(), String> {
+    twitch_window(&window)?;
+    let auth = Arc::clone(auth.inner());
+    tauri::async_runtime::spawn_blocking(move || auth.open_browser()).await
+        .map_err(|_| "Откройте twitch.tv/activate в обычном браузере.".to_owned())?
+}
+
+#[tauri::command]
+fn studio_twitch_cancel(
+    window: WebviewWindow, auth: State<'_, Arc<TwitchAuth>>, overlays: State<'_, Arc<OverlayHub>>, disconnect: bool,
+) -> Result<TwitchView, String> {
+    twitch_window(&window)?;
+    if disconnect { overlays.clear(); }
+    Ok(auth.cancel(disconnect, Instant::now()))
+}
+
+#[tauri::command]
+async fn studio_start_authenticated(
+    window: WebviewWindow, request: Start, confirmed: bool, expected_login: String,
+    auth: State<'_, Arc<TwitchAuth>>, studio: State<'_, Arc<Studio>>,
+    overlays: State<'_, Arc<OverlayHub>>,
+) -> Result<Status, String> {
+    twitch_window(&window)?;
+    if !confirmed || expected_login.len() > 25
+        || !matches!(request.mode, encoder::Mode::Twitch | encoder::Mode::Inspector)
+        || request.stream_key.is_some() || request.output_path.is_some()
+    {
+        return Err("Сначала подтвердите канал и режим отправки Twitch.".into());
+    }
+    if !cfg!(target_os = "linux") {
+        return Err("Защищённый вывод Twitch пока доступен только в этой сборке для Linux.".into());
+    }
+    let studio = Arc::clone(studio.inner());
+    let auth = Arc::clone(auth.inner());
+    let overlays=Arc::clone(overlays.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        studio.require_idle()?;
+        auth.with_key(&expected_login, Instant::now(), |mut key, generation| {
+            let mut request = request;
+            request.stream_key = Some(std::mem::take(&mut *key));
+            let output=studio.start(request, &PathBuf::new())?;
+            if studio.twitch_output_running() { overlays.encoder_start(generation); }
+            Ok(output)
+        })
+    }).await.map_err(|_| "Не удалось подготовить вывод Twitch.".to_owned())?
+}
+
+
+#[tauri::command]
+fn studio_twitch_overlay(
+    window: WebviewWindow, auth: State<'_, Arc<TwitchAuth>>, studio: State<'_, Arc<Studio>>,
+    overlays: State<'_, Arc<OverlayHub>>,
+) -> Result<OverlayView, String> {
+    twitch_window(&window)?;
+    Ok(overlays.inner().read(Arc::clone(auth.inner()), studio.twitch_output_running()))
 }
 
 fn main() {
     let app = tauri::Builder::default()
         .manage(Arc::new(Studio::new()))
         .manage(CaptureArm::default())
+        .manage(Arc::new(TwitchAuth::from_env()))
+        .manage(OverlayHub::new())
         .invoke_handler(tauri::generate_handler![
-            studio_arm_capture, studio_status, studio_start, studio_push, studio_stop
+            studio_arm_capture, studio_status, studio_start, studio_push, studio_stop,
+            studio_twitch_state, studio_twitch_begin, studio_twitch_poll, studio_twitch_open,
+            studio_twitch_cancel, studio_start_authenticated, studio_twitch_overlay
         ])
         .setup(|app| {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("Rassvet Studio")
+                .title("Лицей 34 Студия")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(720.0, 520.0)
                 .on_navigation(local_app)
@@ -123,7 +219,7 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("Не удалось запустить Rassvet Studio");
+        .expect("Не удалось запустить «Лицей 34 Студия»");
     app.run(|handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             let _ = handle.state::<Arc<Studio>>().stop();

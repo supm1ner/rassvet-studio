@@ -1,10 +1,13 @@
 import {W,H,clamp} from './scene.js';
 import {getChatState} from './twitch-chat.js';
+import {paintTwitchChat,paintTwitchBroadcast,paintLyceumLatestFollower,overlayLabel,LYCEUM_RECENT_DASH} from './twitch-overlays.js';
+import {lyceumAssetId} from './lyceum-assets.js';
+const quietMotion=globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
 function rect(c,x,y,w,h,r=0){c.beginPath();if(r&&c.roundRect)c.roundRect(x,y,w,h,r);else c.rect(x,y,w,h);}
 function bg(c,l){
  const {x,y,w,h}=l;
  c.save();c.translate(x,y);c.scale(w/W,h/H);
- const title=l.variant==='break'?'02  /  ПЕРЕРЫВ':l.variant==='main'?'01  /  ОСНОВНОЙ ЭФИР':'РАССВЕТ  /  СТУДИЯ';
+ const title=l.variant==='break'?'02  /  ПЕРЕРЫВ':l.variant==='main'?'01  /  ОСНОВНОЙ ЭФИР':'ЛИЦЕЙ 34  /  СТУДИЯ';
  const gradient=c.createLinearGradient(0,0,W,H);
  gradient.addColorStop(0,'#1d1d1d');
  gradient.addColorStop(.64,l.variant==='break'?'#272727':'#1f1f1f');
@@ -26,18 +29,27 @@ function bg(c,l){
  c.fillStyle='#eeeeee';c.font='650 23px system-ui';c.fillText(title,96,116);
  c.strokeStyle='#686868';c.lineWidth=1.5;
  c.beginPath();c.moveTo(96,143);c.lineTo(382,143);c.moveTo(96,616);c.lineTo(1184,616);c.stroke();
- c.fillStyle='#aaaaaa';c.font='600 18px system-ui';c.fillText('RASSVET STUDIO',96,652);
+ c.fillStyle='#aaaaaa';c.font='600 18px system-ui';c.fillText('ЛИЦЕЙ 34 СТУДИЯ',96,652);
  c.textAlign='right';c.fillText('16:9',1184,652);
  c.restore();
 }
-function media(c,el,l){
+function media(c,el,l,{withoutLatestDash=false}={}){
  const dw=el.videoWidth||el.naturalWidth||el.width;
  const dh=el.videoHeight||el.naturalHeight||el.height;
  if(!dw||!dh||(typeof el.readyState==='number'&&el.readyState<2))return false;
  const s=l.fit==='contain'?Math.min(l.w/dw,l.h/dh):Math.max(l.w/dw,l.h/dh);
  c.save();rect(c,l.x,l.y,l.w,l.h,l.type==='camera'?15:0);c.clip();
  if(l.fit==='contain'&&l.type!=='image'){c.fillStyle='#1d1d1d';c.fillRect(l.x,l.y,l.w,l.h);}
- c.drawImage(el,l.x+(l.w-dw*s)/2,l.y+(l.h-dh*s)/2,dw*s,dh*s);
+ if(withoutLatestDash&&dw*H===dh*W){
+  const {x,y,w,h,copyX}=LYCEUM_RECENT_DASH,k=dw/W;
+  // Skip the baked dash, then blend clean pixels from the same artwork over the original
+  // gameplay. No opaque patch, screenshot readback, alpha loss or mutation of the PNG.
+  c.save();
+  c.beginPath();c.rect(0,0,W,H);c.rect(x,y,w,h);c.clip('evenodd');
+  c.drawImage(el,0,0,W,H);
+  c.restore();
+  c.drawImage(el,copyX*k,y*k,w*k,h*k,x,y,w,h);
+ }else c.drawImage(el,l.x+(l.w-dw*s)/2,l.y+(l.h-dh*s)/2,dw*s,dh*s);
  c.restore();return true;
 }
 function placeholder(c,l){
@@ -54,75 +66,6 @@ function placeholder(c,l){
   :type==='screen'?'Экран не выбран'
   :'Изображение не выбрано';
  c.fillText(msg,x+w/2,y+h/2,w-18);
- c.restore();
-}
-function drawChat(c,l){
- const {x,y,w,h}=l;
- const state=getChatState(l.channel);
- const embedded=l.embedded===true;
- const pad=embedded?7:14,headH=embedded?0:38;
- const fontSize=clamp(l.size||16,11,36);
- const lineH=Math.round(fontSize*1.32);
- c.save();rect(c,x,y,w,h,12);c.clip();
- c.fillStyle=`rgba(18, 22, 34, ${(l.bgOpacity??78)/100})`;
- c.fillRect(x,y,w,h);
- if(!embedded){
- c.fillStyle='rgba(145, 70, 255, 0.88)';
- c.fillRect(x,y,w,headH);
- c.fillStyle='#ffffff';
- c.font='700 13px system-ui';
- c.textBaseline='middle';
- c.textAlign='left';
- c.fillText(state.channel?`ЧАТ · #${state.channel}`:'ЧАТ TWITCH',x+pad,y+headH/2,w-60);
- const dotColor=state.status==='connected'?'#00f593':state.status==='connecting'||state.status==='reconnecting'?'#ffd166':'#d4d4d4';
- c.fillStyle=dotColor;c.beginPath();c.arc(x+w-pad-5,y+headH/2,4.5,0,Math.PI*2);c.fill();
- c.strokeStyle='rgba(255,255,255,0.12)';c.lineWidth=1;rect(c,x+.5,y+.5,w-1,h-1,12);c.stroke();
- }
- const bodyY=y+headH+pad,bodyH=h-headH-pad*2,maxW=w-pad*2;
- if(!state.channel){
-  c.fillStyle='rgba(235,235,245,0.72)';c.font='500 14px system-ui';c.textAlign='center';
-  c.fillText('Укажите канал Twitch',x+w/2,bodyY+bodyH/2-10,maxW);
-  c.fillText('в свойствах слоя',x+w/2,bodyY+bodyH/2+12,maxW);
-  c.restore();return;
- }
- if(!state.messages.length){
-  if(embedded){c.restore();return;}
-  c.fillStyle='rgba(235,235,245,0.68)';c.font='500 14px system-ui';c.textAlign='center';
-  const note=state.status==='connected'?'Ждём сообщения в чате…':state.status==='error'?'Ошибка подключения к чату':'Подключаемся к Twitch…';
-  c.fillText(note,x+w/2,bodyY+bodyH/2,maxW);
-  c.restore();return;
- }
- c.textAlign='left';c.textBaseline='top';c.font=`500 ${fontSize}px system-ui`;
- const wrapped=[];
- for(const msg of state.messages.slice(-24)){
-  const prefix=msg.user+': ';
-  const words=(prefix+msg.text).split(/\s+/);
-  let row='',first=true;
-  for(const word of words){
-   const test=row?row+' '+word:word;
-   if(row&&c.measureText(test).width>maxW){
-    wrapped.push({text:row,user:first?prefix:'',color:msg.color});
-    row=word;first=false;
-   }else row=test;
-  }
-  if(row)wrapped.push({text:row,user:first?prefix:'',color:msg.color});
- }
- const maxRows=Math.max(1,Math.floor(bodyH/lineH));
- const visible=wrapped.slice(-maxRows).map(row=>embedded?{...row,color:'#ecc67b'}:row);
- let cy=bodyY+bodyH-visible.length*lineH;
- for(const row of visible){
-  if(row.user&&row.text.startsWith(row.user)){
-   c.font=`700 ${fontSize}px system-ui`;c.fillStyle=row.color;
-   c.fillText(row.user,x+pad,cy,maxW);
-   const uw=c.measureText(row.user).width;
-   c.font=`500 ${fontSize}px system-ui`;c.fillStyle='#f3f4f8';
-   c.fillText(row.text.slice(row.user.length),x+pad+uw,cy,Math.max(10,maxW-uw));
-  }else{
-   c.font=`500 ${fontSize}px system-ui`;c.fillStyle='#f3f4f8';
-   c.fillText(row.text,x+pad,cy,maxW);
-  }
-  cy+=lineH;
- }
  c.restore();
 }
 function drawTimer(c,l){
@@ -161,16 +104,18 @@ function lines(c,text,width){
  }
  return rows.slice(0,16);
 }
-export function paint(canvas,scene,resources,selected){
+export function paint(canvas,scene,resources,selected,overlay){
  const c=canvas.getContext('2d',{alpha:false});
  c.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);
  c.globalAlpha=1;c.fillStyle='#151515';c.fillRect(0,0,W,H);
+ const latest=scene?.lyceum==='live'&&overlay?.live===true&&overlay.followersStatus==='ready'
+  ?overlayLabel(overlay.recentFollowers?.[0]?.displayName):'';
  for(const l of scene?.layers||[]){
   if(!l.visible||!l.opacity)continue;
   c.save();c.globalAlpha=l.opacity/100;
   if(l.type==='background')bg(c,l);
   else if(l.type==='color'){c.fillStyle=l.color;c.fillRect(l.x,l.y,l.w,l.h);}
-  else if(l.type==='chat')drawChat(c,l);
+  else if(l.type==='chat')paintTwitchChat(c,l,getChatState(l.channel));
   else if(l.type==='timer')drawTimer(c,l);
   else if(l.type==='text'){
    rect(c,l.x,l.y,l.w,l.h);c.clip();c.fillStyle=l.color;c.font=`780 ${l.size}px system-ui`;
@@ -178,11 +123,17 @@ export function paint(canvas,scene,resources,selected){
    lines(c,l.content,l.w).forEach((row,i)=>c.fillText(row,l.x,l.y+i*l.size*1.03,l.w));
   } else {
    const resource=resources.get(l.id);
-   try {if(!resource?.element||!media(c,resource.element,l))placeholder(c,l);}
-   catch{placeholder(c,l);}
+   const element=resource?.element,dw=element?.naturalWidth,dh=element?.naturalHeight;
+   const withoutLatestDash=!!latest&&l.type==='image'&&l.assetId===lyceumAssetId('live')&&
+    l.x===0&&l.y===0&&l.w===W&&l.h===H&&l.opacity===100&&dw>0&&dw*H===dh*W;
+   try {
+    if(!element||!media(c,element,l,withoutLatestDash?{withoutLatestDash}:undefined))placeholder(c,l);
+    else if(withoutLatestDash)paintLyceumLatestFollower(c,latest);
+   }catch{placeholder(c,l);}
   }
   c.restore();
  }
+ if(overlay?.live)paintTwitchBroadcast(c,overlay,{width:W,height:H,reducedMotion:quietMotion?.matches===true,school:!!scene?.lyceum});
  if(selected?.visible){
   const {x,y,w,h,locked}=selected;
   c.save();c.lineWidth=3.5;c.strokeStyle=locked?'#dcdcdc9a':'#e7e7e7';c.strokeRect(x,y,w,h);

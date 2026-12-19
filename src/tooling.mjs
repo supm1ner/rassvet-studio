@@ -29,5 +29,5 @@ if (process.argv[2] === 'build') {
       res.writeHead(200,{'Content-Type':types[path.extname(rel)],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
       res.end(req.method==='HEAD'?undefined:data);
     }catch{res.writeHead(404);res.end('Not found');}
-  }).listen(port,'127.0.0.1',()=>console.log(`Рассвет Студия · http://127.0.0.1:${port}`));
+  }).listen(port,'127.0.0.1',()=>console.log(`Лицей 34 Студия · http://127.0.0.1:${port}`));
 }

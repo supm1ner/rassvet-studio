@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -268,7 +269,7 @@ fn configure_twitch_output(
 ) -> Result<File, String> {
     // Match Twitch URL semantics and OBS: the flag is part of the stream
     // name sent in the Publish command, not the Connect app/tcUrl.
-    let link = twitch_playpath(mode, key)?;
+    let link = Zeroizing::new(twitch_playpath(mode, key)?);
     let credential = private_stream_key(cmd, &link)?;
     cmd.args([
         "-f", "flv", "-flvflags", "no_duration_filesize", "-rw_timeout", "8000000",
@@ -289,6 +290,18 @@ fn ca_bundle() -> Option<&'static str> {
 }
 
 impl Studio {
+    pub(crate) fn twitch_output_running(&self) -> bool {
+        let session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        session.status.mode == Some(Mode::Twitch) && session.status.phase == "running"
+    }
+
+    pub(crate) fn require_idle(&self) -> Result<(), String> {
+        let session = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if session.active.is_some() || session.stopping {
+            Err("Сначала останови текущую сессию.".into())
+        } else { Ok(()) }
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_program(probe_ffmpeg())
     }
@@ -339,7 +352,7 @@ impl Studio {
         let program = self
             .program
             .as_ref()
-            .ok_or("Установи FFmpeg и перезапусти Rassvet Studio.")?;
+            .ok_or("Установите FFmpeg и перезапустите «Лицей 34 Студия».")?;
         let mut session = self.guard();
         Self::reap(&mut session);
         if session.active.is_some() || session.stopping {
@@ -369,7 +382,7 @@ impl Studio {
             }
             Mode::Twitch | Mode::Inspector => {
                 let cafile = ca_bundle().ok_or("Не найден системный пакет ca-certificates.")?;
-                let key = request.stream_key.take().ok_or("Нужен ключ Twitch.")?;
+                let key = Zeroizing::new(request.stream_key.take().ok_or("Нужен ключ Twitch.")?);
                 anonymous_key = Some(configure_twitch_output(
                     &mut cmd, request.mode, &key, TWITCH_RTMPS, TWITCH_HOST, cafile,
                 )?);

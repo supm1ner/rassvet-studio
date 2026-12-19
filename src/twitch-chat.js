@@ -4,6 +4,17 @@ const MAX_MESSAGES = 40;
 const PALETTE = ['#ff75e6', '#9146ff', '#00f593', '#ffb347', '#6ec1ff', '#ff6b6b', '#ffd166', '#8be9fd'];
 
 const sessions = new Map();
+let nativeFeed=null;
+export function setNativeChatFeed(view){
+ if(!view){nativeFeed=null;return;}
+ const channel=normalizeChannel(view.channel);
+ if(!channel){nativeFeed=null;return;}
+ const status=['idle','connecting','connected','unavailable'].includes(view.chatStatus)?view.chatStatus:'unavailable';
+ const messages=Array.isArray(view.messages)?view.messages.slice(-24).filter(m=>typeof m?.user==='string'&&typeof m?.text==='string')
+  .map(({user,text,color})=>({user:user.slice(0,32),text:text.slice(0,320),color:/^#[0-9a-f]{6}$/i.test(color)?color:'#ead4dc'})):[];
+ nativeFeed={channel,status,messages};
+}
+
 
 export function normalizeChannel(raw) {
   return String(raw || '')
@@ -54,6 +65,7 @@ function parsePrivmsg(line) {
 
 export function getChatState(rawChannel) {
   const channel = normalizeChannel(rawChannel);
+  if(nativeFeed?.channel===channel)return nativeFeed;
   if (!channel) return { channel: '', status: 'idle', messages: [] };
   const s = sessions.get(channel);
   if (!s) return { channel, status: 'idle', messages: [] };

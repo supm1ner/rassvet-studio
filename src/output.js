@@ -1,3 +1,4 @@
+import {playTwitchCue} from './twitch-alert-sound.js';
 const command=()=>globalThis.__TAURI__?.core?.invoke;
 export const native=()=>typeof command()==='function';
 const call=(name,arg)=>command()(name,arg);
@@ -10,7 +11,7 @@ export function readable(error){
  return (s||'Операция недоступна на этом устройстве.').slice(0,400);
 }
 export function audioMixer(state){
- let ctx,destination;
+ let ctx,destination,twitchCueArmed=false;
  const channels=new Map();
  function get(){
   if(!ctx){
@@ -57,7 +58,10 @@ export function audioMixer(state){
    }
    return n;
   },
-  tracks(){return channels.size?destination?.stream.getAudioTracks()||[]:[];},
+  async prepareTwitchCues(){await get().resume();twitchCueArmed=true;},
+  finishTwitchCues(){twitchCueArmed=false;},
+  twitchCue(kind,volume){return twitchCueArmed&&playTwitchCue(ctx,destination,kind,volume);},
+  tracks(){return channels.size||twitchCueArmed?destination?.stream.getAudioTracks()||[]:[];},
   close(){for(const id of [...channels.keys()])this.remove(id);ctx?.close().catch(()=>{});}
  };
 }
@@ -86,9 +90,9 @@ export function outputs(onChange){
  function clear(s){
   for(const t of s?.video??[])t.stop();
  }
- async function start({target,canvas,audio,quality,key}){
+ async function start({target,canvas,audio,quality,key,accountLogin}){
   if(phase!=='idle')return;
-  if((target==='twitch'||target==='test'||target==='inspector')&&!native())throw Error('Для этой операции нужен настольный Рассвет Студия.');
+  if((target==='twitch'||target==='test'||target==='inspector')&&!native())throw Error('Для этой операции откройте настольное приложение «Лицей 34 Студия».');
   if(!canvas.captureStream||typeof globalThis.MediaRecorder!=='function')
    throw Error('В этом WebView запись холста недоступна. Откройте веб-версию на localhost в Chromium.');
   update({phase:'starting',mode:target,path:null,detail:''});
@@ -143,8 +147,14 @@ export function outputs(onChange){
    if(native()){
     const request={mode:target,width:quality.width,height:quality.height,fps:quality.fps,mimeType:s.mime,
      videoBitrateKbps:quality.videoBitrateKbps};
-    if(target==='twitch'||target==='inspector')request.streamKey=key;
-    backend=await call('studio_start',{request});launched=true;
+    const streaming=target==='twitch'||target==='inspector';
+    if(streaming&&accountLogin){
+     backend=await call('studio_start_authenticated',{request,confirmed:true,expectedLogin:accountLogin});
+    }else{
+     if(streaming)request.streamKey=key;
+     backend=await call('studio_start',{request});
+    }
+    launched=true;
     if(backend?.phase==='failed')throw Error(backend.message||'Кодировщик не запустился.');
    }
    session=s;recorder.start(750);

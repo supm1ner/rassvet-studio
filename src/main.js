@@ -1,10 +1,12 @@
+import {createTwitchAccount} from './twitch-account.js';
+import {createTwitchOverlayState} from './twitch-overlays.js';
 import {W,H,clamp,uuid,clone,TYPES,BITRATE,QUALITY,SCHOOL_QUALITY,PRESETS,newScene,newLayer,readProject,writeProject} from './scene.js';
 import {paint} from './painter.js';
 import {schoolScenes,addMissingSchoolScenes} from './lyceum.js';
 import {lyceumAssetName,fetchLyceumArtwork} from './lyceum-assets.js';
 import {saveImage,loadImage} from './image-store.js';
 import {native,outputs,audioMixer,readable} from './output.js';
-import {ensureChat,normalizeChannel,disconnectChat,getChatState,closeAllChats} from './twitch-chat.js';
+import {ensureChat,normalizeChannel,disconnectChat,getChatState,closeAllChats,setNativeChatFeed} from './twitch-chat.js';
 
 const $=(s,root=document)=>root.querySelector(s);
 const escapes={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'};
@@ -47,8 +49,8 @@ const iconButton=(name,label,attrs='')=>`<button type="button" class="icon-butto
 const app=$('#app');
 app.innerHTML=`
 <header class="topbar">
-  <div class="brand"><img src="./src/mark.svg" alt="" width="31" height="31"><strong>Рассвет Студия</strong></div>
-  <button class="workspace-label school-quick" type="button" id="loadLyceum" title="Открыть сцены Лицея №34"><i></i> Лицей №34 · Киберспорт</button>
+  <div class="brand"><img src="./src/assets/lyceum34/avatar.png" alt="" width="31" height="31"><strong>Лицей 34 Студия</strong></div>
+  <button class="workspace-label school-quick" type="button" id="loadLyceum" title="Открыть сцены Лицея №34"><i></i> Школьные эфиры · Сцены</button>
   <div class="top-actions"><span class="local-status" id="runtime"></span><div class="event-label" id="eventStatus"><i></i>НЕ В ЭФИРЕ</div>${iconButton('settings','Настройки студии','id="settings"')}</div>
 </header>
 <div class="studio-content">
@@ -103,7 +105,7 @@ app.innerHTML=`
 const defaults=schoolScenes();
 const loaded=readProject(localStorage);
 const state={scenes:loaded?.scenes||defaults,customPresets:loaded?.customPresets||[],active:loaded?.active||defaults[0].id,
- schoolMode:loaded?loaded.schoolMode:true,quality:loaded?.quality||SCHOOL_QUALITY,videoBitrate:loaded?.videoBitrate??null,volume:loaded?.volume||{mic:80,screen:75},
+ schoolMode:loaded?loaded.schoolMode:true,twitchChat:loaded?.twitchChat!==false,twitchCue:loaded?.twitchCue??12,quality:loaded?.quality||SCHOOL_QUALITY,videoBitrate:loaded?.videoBitrate??null,volume:loaded?.volume||{mic:80,screen:75},
  muted:loaded?.muted||{mic:false,screen:false},layer:null,program:null};
 const resources=new Map();
 let programResources=new Map();
@@ -115,6 +117,11 @@ const activeScene=()=>state.scenes.find(s=>s.id===state.active);
 const activeLayer=()=>activeScene().layers.find(l=>l.id===state.layer);
 const setLayer=()=>state.layer=activeScene().layers.at(-1)?.id||null;
 const restoration=new Map();
+const twitchTimeline=createTwitchOverlayState();
+const wallStart=Date.now()-performance.now();
+const monotonicUTC=()=>wallStart+performance.now();
+let overlayOwner='',overlayEpoch=0,overlayPending=false,overlayTimer=0,overlayVerified=false,ownerHasChat=false;
+
 state.program=clone(state.scenes.find(s=>s.lyceum==='starting')||activeScene());
 setSchoolTheme();
 setLayer();
@@ -122,10 +129,61 @@ function save(){writeProject(localStorage,state);}
 function outputQuality(){const q=QUALITY[state.quality];return {...q,videoBitrateKbps:state.videoBitrate??q.videoBitrateKbps};}
 function qualitySummary(){const q=outputQuality();return q.label+' · '+q.videoBitrateKbps+' кбит/с';}
 function setSchoolTheme(){document.documentElement.dataset.studioKit=state.schoolMode?'lyceum34':'mono';}
-function draw(){
- paint(preview,activeScene(),resources,activeLayer());
- paint(program,state.program,programResources);
+function nativeChatScene(scene){
+ if(!overlayOwner||!ownerHasChat||!state.twitchChat||scene.lyceum!=='live')return scene;
+ return {...scene,layers:scene.layers.map(l=>l.type==='chat'
+  ? {...l,visible:true,channel:overlayOwner} : l)};
 }
+function resetNativeOverlay(){
+ overlayVerified=false;twitchTimeline.reset();setNativeChatFeed(null);
+}
+function twitchAccountChanged(s){
+ refreshTwitchAccountPane(s);
+ const channel=s.phase==='signed'?s.login:'';
+ if(channel===overlayOwner&&ownerHasChat===s.canChat)return;
+ overlayOwner=channel;ownerHasChat=!!s.canChat;
+ overlayEpoch++;resetNativeOverlay();
+ if(channel){void readNativeOverlays();}
+ else draw();
+}
+async function readNativeOverlays(){
+ clearTimeout(overlayTimer);
+ if(!overlayOwner||overlayPending)return;
+ const generation=overlayEpoch,owner=overlayOwner;overlayPending=true;
+ try{
+  const v=await window.__TAURI__.core.invoke('studio_twitch_overlay');
+  if(overlayEpoch!==generation||overlayOwner!==owner)return;
+  if(v?.channel!==owner){void twitchLogin.refresh();return;}
+  if(ownerHasChat)setNativeChatFeed(v);
+  const c=controller.status(), active=c.phase==='running'&&c.mode==='twitch'&&v.live===true;
+  if(active&&!overlayVerified)twitchTimeline.start(monotonicUTC());
+  else if(!active&&overlayVerified)twitchTimeline.stop();
+  overlayVerified=active;
+  twitchTimeline.observeFollowers(v.followers,monotonicUTC(),v.followersStatus);
+  draw();
+ }catch{
+  if(overlayEpoch===generation){
+   overlayVerified=false;twitchTimeline.stop();
+   twitchTimeline.observeFollowers([],monotonicUTC(),'unavailable');
+   if(ownerHasChat)setNativeChatFeed({channel:owner,chatStatus:'unavailable',messages:[]});
+   draw();
+  }
+ }finally{
+  overlayPending=false;
+  if(overlayOwner)overlayTimer=setTimeout(readNativeOverlays,2000);
+ }
+}
+function drawPreview(){paint(preview,nativeChatScene(activeScene()),resources,activeLayer());}
+function drawProgram(){
+ const now=monotonicUTC();
+ const publicOverlay=overlayVerified?twitchTimeline.view(now):null;
+ paint(program,nativeChatScene(state.program),programResources,null,publicOverlay);
+ if(publicOverlay?.live){
+  const cue=twitchTimeline.takeCue(now);
+  if(cue)mixer.twitchCue(cue.kind,state.twitchCue/100);
+ }
+}
+function draw(){drawPreview();drawProgram();}
 function tick(){
  if(paintTimer)clearTimeout(paintTimer);
  const elapsed=performance.now();
@@ -135,8 +193,8 @@ function tick(){
  const painting=moving||status.phase==='running',frameTime=1000/QUALITY[state.quality].fps;
  if((painting&&elapsed-lastPaint>=frameTime-1)||(hasTimer&&elapsed-lastPaint>=250)){
   if(status.phase==='running'&&state.quality===SCHOOL_QUALITY){
-   paint(program,state.program,programResources);
-   if(elapsed-lastPreviewPaint>=33){paint(preview,activeScene(),resources,activeLayer());lastPreviewPaint=elapsed;}
+   drawProgram();
+   if(elapsed-lastPreviewPaint>=33){drawPreview();lastPreviewPaint=elapsed;}
   }else draw();
   lastPaint=elapsed;
  }
@@ -229,6 +287,10 @@ function renderMixer(){
 }
 function renderOutput(s=controller.status()){
  if(s.phase==='idle'&&inspectorFrames)clearPrivateTest();
+ if(s.phase!=='running'||s.mode!=='twitch'){
+  if(overlayVerified){overlayVerified=false;twitchTimeline.stop();}
+  if(s.phase==='idle'&&!outputIntentBusy)mixer.finishTwitchCues();
+ }
  const busy=s.phase!=='idle';
  const ongoing=s.phase==='running';
  $('#loadLyceum').disabled=busy;
@@ -450,6 +512,10 @@ function attachLayerChat(channel){
 }
 function connectChatLayer(l=activeLayer()){
  if(!l||l.type!=='chat')return;
+ if(overlayOwner&&ownerHasChat&&activeScene().lyceum==='live'){
+  state.twitchChat=!state.twitchChat;save();draw();
+  notify(state.twitchChat?'Чат подключённого Twitch показан.':'Чат скрыт.');return;
+ }
  const clean=normalizeChannel(l.channel);
  if(!clean){notify('Укажите имя канала Twitch в поле выше.',true);return;}
  if(getChatState(clean).status!=='idle'){disconnectChat(clean);renderInspector();draw();notify('Чат отключён.');return;}
@@ -482,7 +548,8 @@ function addLayer(type){
  else if(type==='chat')$('[data-prop="channel"]')?.focus();
 }
 function openDialog(title,note,body){
- $('#modalInner').innerHTML=`<header class="modal-head"><div><span class="kicker"><i></i> РАССВЕТ СТУДИЯ</span><h2 id="modalHeading">${esc(title)}</h2></div>${iconButton('close','Закрыть','data-close')}</header>${note?`<p class="modal-note">${esc(note)}</p>`:''}${body}`;
+ if($('#twitchAccountView')&&!body.includes('id="twitchAccountView"'))twitchLogin.dismiss();
+ $('#modalInner').innerHTML=`<header class="modal-head"><div><span class="kicker"><i></i> ЛИЦЕЙ 34 СТУДИЯ</span><h2 id="modalHeading">${esc(title)}</h2></div>${iconButton('close','Закрыть','data-close')}</header>${note?`<p class="modal-note">${esc(note)}</p>`:''}${body}`;
  if(!dialog.open)dialog.showModal();
 }
 function closeDialog(){if(dialog.open)dialog.close();}
@@ -496,6 +563,68 @@ function sceneDialog(){
   <div class="preset-list">${PRESETS.map(p=>`<button type="submit" name="preset" value="${p.id}"><span class="scene-thumb thumb-${p.id}"></span><span><strong>${p.name}</strong><small>${p.note}</small></span>${svg('take')}</button>`).join('')}</div>
   ${state.customPresets.length?`<p class="user-presets-label">МОИ ШАБЛОНЫ</p><div class="preset-list custom-list">${state.customPresets.map(p=>`<div class="custom-preset"><button type="submit" name="preset" value="custom:${p.id}"><span class="scene-thumb thumb-${p.scene.preset}"></span><span><strong>${esc(p.name)}</strong><small>Пользовательский шаблон</small></span>${svg('take')}</button>${iconButton('trash','Удалить шаблон: '+p.name,`data-delete-preset="${p.id}"`)}</div>`).join('')}</div>`:''}</form>`);
 }
+
+let accountReturn='settings',accountPaneKey='';
+const twitchLogin=createTwitchAccount({
+ invoke:(name,args)=>window.__TAURI__.core.invoke(name,args),
+ changed:twitchAccountChanged,
+});
+function refreshTwitchAccountPane(s){
+ const pane=$('#twitchAccountView');
+ if(!pane||!dialog.open)return;
+ const key=[s.phase,s.login,s.userCode,s.issue].join('|');
+ if(accountPaneKey===key)return;
+ accountPaneKey=key;
+ const issue=s.issue?'<p class="twitch-issue" role="status">'+esc(s.issue)+'</p>':'';
+ let body='';
+ if(s.phase==='waiting'&&s.userCode){
+  body='<ol class="twitch-steps"><li>Откройте Twitch в обычном браузере.</li><li>Введите код и проверьте аккаунт и разрешение.</li></ol>'+
+   '<p class="twitch-pin" aria-label="Код активации"><code>'+esc(s.userCode)+'</code></p>'+
+   '<p class="info-note">В Studio не нужно вводить пароль. Если браузер не открылся, адрес: <strong>twitch.tv/activate</strong>.</p>'+
+   '<div class="modal-actions"><button type="button" class="button secondary" id="cancelTwitchLogin">Отменить вход</button><button type="button" class="button primary" id="openTwitchBrowser">Открыть Twitch</button></div>';
+ }else if(s.phase==='starting'){
+  body='<p class="info-note" role="status">Запрашиваем код Twitch…</p><div class="modal-actions"><button type="button" class="button secondary" id="cancelTwitchLogin">Отмена</button></div>';
+ }else if(s.phase==='signed'&&s.login){
+  body='<p class="twitch-account-name" role="status">Подключён @'+esc(s.login)+'</p>'+
+   '<p class="info-note">Вход действует до закрытия Студии или истечения сессии. Эфир не начался. '+(s.canChat?'Чат разрешён. ':'Чат не разрешён. ')+(s.canFollowers?'Оповещения о новых подписчиках разрешены.':'Имена новых подписчиков недоступны.')+'</p>'+
+   '<div class="modal-actions"><button type="button" class="button secondary" id="disconnectTwitch">Выйти из Twitch</button><button type="button" class="button primary" id="returnTwitch">Готово</button></div>';
+ }else if(s.phase==='unsupported'){
+  body='<p class="info-note">В этой настольной сборке защищённый вывод Twitch пока не поддерживается.</p>';
+ }else if(s.phase==='unconfigured'){
+  body='<p class="info-note">В этой сборке не настроен публичный Twitch Client ID. Для активации нужен ID зарегистрированного приложения типа Public. Секрет приложения не нужен.</p>'+
+    '<p class="info-note">Параметр запуска: <code>RASSVET_TWITCH_CLIENT_ID</code>. Пока можно использовать ручной ключ в окне трансляции.</p>'+
+    '<div class="modal-actions"><button type="button" class="button primary" id="returnTwitch">Понятно</button></div>';
+ }else{
+  body='<p class="info-note">Twitch попросит доступ к ключу вашего канала, чтению чата и списку его новых подписчиков. Студия не пишет в чат; ключ не покажет и не сохранит. Если эти функции не нужны, выберите «Только эфир».</p>'+
+    '<div class="modal-actions"><button type="button" class="button secondary" data-close>Отмена</button><button type="button" class="button secondary" id="beginTwitchStreamOnly">Только эфир</button><button type="button" class="button primary" id="beginTwitchLogin">Получить код</button></div>';
+ }
+ pane.innerHTML=issue+body;
+}
+function showTwitchAccount(returnTo='settings'){
+ if(!native())return;
+ accountReturn=returnTo;accountPaneKey='';
+ openDialog('Вход в Twitch','Авторизация открывается на официальном сайте Twitch. Вход сам по себе не запускает эфир.',
+  '<section id="twitchAccountView" aria-label="Аккаунт Twitch"></section>');
+ refreshTwitchAccountPane(twitchLogin.state());
+ void twitchLogin.present();
+}
+function returnFromTwitch(){
+ const target=accountReturn;
+ if(target==='settings'){settingsDialog();return;}
+ void showLive(target==='inspector');
+}
+function twitchStartFields(inspector,manual) {
+ const auth=twitchLogin.state();
+ const ready=!!auth.login&&!manual&&auth.phase==='signed';
+ const authText=ready
+  ? '<p class="twitch-account-name">Канал: @'+esc(auth.login)+'</p><p class="info-note">Студия запросит ключ в Twitch при подтверждении. Ключ не появится в этом окне.</p>'
+  : '<label class="text-field">Ключ трансляции Twitch<input type="password" name="key" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="180" required placeholder="Вставьте ключ из панели Twitch"></label>';
+ return {ready,login:ready?auth.login:'',authText,
+  choice:ready?'<button type="button" class="link-button" id="useManualTwitch">Ввести ключ вручную</button>'
+   :'<button type="button" class="link-button" id="showTwitchAccount">Войти через Twitch</button>'};
+}
+
+
 function settingsDialog(){
  const q=QUALITY[state.quality];
  const status=controller.status();
@@ -505,23 +634,32 @@ function settingsDialog(){
   <button type="button" class="link-button" id="resetBitrate" ${status.phase!=='idle'?'disabled':''}>Битрейт по профилю</button>
   <p class="info-note">Школьный профиль: 1080p · 60 кадр/с и 6000 кбит/с. При пропусках кадров выберите более лёгкий профиль; фактический сигнал карты зависит от устройства. Настольный поток использует интервал ключевых кадров 2 с и AAC 128 кбит/с при наличии звука.</p>
   <div class="school-settings"><button type="button" id="loadLyceumSettings" class="button secondary" ${status.phase!=='idle'?'disabled':''}>Открыть сцены Лицея №34</button><button type="button" id="toggleSchoolTheme" class="button secondary">${state.schoolMode?'Монохромный интерфейс':'Цвета Лицея №34'}</button></div>
+  ${native()?'<button type="button" id="twitchAccount" class="button secondary full-width">'+(twitchLogin.state().login?'Twitch · @'+esc(twitchLogin.state().login):'Войти через Twitch')+'</button>':''}
+  ${native()?'<label class="checkbox-field"><input type="checkbox" id="twitchShowChat" '+(state.twitchChat?'checked':'')+'> Показывать чат подключённого Twitch в игровой сцене</label><label class="text-field">Громкость оповещений в эфире (%) <input id="twitchCueVolume" type="number" min="0" max="35" step="1" value="'+state.twitchCue+'"></label><p class="info-note">0 — без звука. Напоминание просто появляется в эфире; сообщений в чат нет.</p>':''}
   <button type="button" id="importObs" class="button secondary full-width">${svg('download')} Импорт сцен OBS (.json)</button>
   <p class="info-note">${native()?(status.backend?.ffmpegAvailable?'FFmpeg доступен. Тест кодировщика работает без сети.':'Если FFmpeg не установлен, потребуется установить его для настольной записи и Twitch.'):'Браузер может записывать локальные файлы. Тест кодировщика и Twitch доступны в настольной студии.'}</p>`);
 }
-function showLive(inspector=false){
+async function showLive(inspector=false,manual=false){
  if(!native()){
   openDialog('Twitch в настольной студии','Веб-версия не отправляет видео в сеть. Используйте настольное приложение с FFmpeg, чтобы начать поток.',
-   `<button type="button" class="button primary full-width" data-close>Понятно</button>`);return;
+   '<button type="button" class="button primary full-width" data-close>Понятно</button>');return;
  }
- openDialog(inspector?'Тест Twitch без эфира':'Подключить Twitch',
+ const options=twitchStartFields(inspector,manual);
+ function render(fields){openDialog(inspector?'Тест Twitch без эфира':'Подключить Twitch',
  inspector?'Отправится только тестовая заставка. Камера, экран и микрофон не используются. Тест остановится через минуту.':'Студия отправит программу и звук микшера на Twitch. Это может начать публичную трансляцию.',`
-  <form id="liveForm" data-mode="${inspector?'inspector':'twitch'}"><p class="info-note">Выход: ${esc(qualitySummary())}.</p><label class="text-field">Ключ трансляции Twitch
-   <input type="password" name="key" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="180" required placeholder="Вставьте ключ из панели Twitch"></label>
+  <form id="liveForm" data-mode="${inspector?'inspector':'twitch'}" data-login="${esc(fields.login)}"><p class="info-note">Выход: ${esc(qualitySummary())}.</p>${fields.authText}
+   ${fields.choice}
    <label class="checkbox-field"><input name="confirm" type="checkbox" required> ${inspector?'Запустить непубличный тест Twitch Inspector':'Я хочу начать публичную передачу в Twitch сейчас'}.</label>
    <div class="modal-actions"><button type="button" class="button secondary" data-close>Отмена</button>
-    <button type="submit" class="button primary">${svg('twitch')} ${inspector?'Начать тест':'Начать отправку'}</button></div></form>`);
+    <button type="submit" class="button primary">${svg('twitch')} ${inspector?'Начать тест':'Начать отправку'}</button></div></form>`);}
+ render(options);
+ const original=$('#liveForm');
+ await twitchLogin.refresh();
+ const update=twitchStartFields(inspector,manual);
+ if(dialog.open&&original===$('#liveForm')&&update.login!==options.login&&
+    !original.elements.key?.value&&!original.elements.confirm?.checked)render(update);
 }
-let inspectorTimer=0, inspectorFrames=0;
+let inspectorTimer=0, inspectorFrames=0, outputIntentBusy=false;
 function privateTestPattern(q){
  const canvas=document.createElement('canvas');
  canvas.width=q.width;canvas.height=q.height;
@@ -538,7 +676,7 @@ function privateTestPattern(q){
   g.fillStyle='#f0f0f0';g.fillRect(0,(time*120)%h,w,12);
   g.fillStyle='#000000';g.fillRect(w*.08,h*.35,w*.84,h*.3);
   g.fillStyle='#ffffff';g.font=`700 ${Math.round(w*.055)}px sans-serif`;
-  g.fillText('RASSVET STUDIO · TWITCH TEST',w*.11,h*.49,w*.78);
+  g.fillText('ЛИЦЕЙ 34 СТУДИЯ · ТЕСТ TWITCH',w*.11,h*.49,w*.78);
   g.font=`500 ${Math.round(w*.027)}px monospace`;
   g.fillText(`${w}×${h}  /  ${q.fps} FPS  /  ${Math.floor(time)}s`,w*.11,h*.58);
  }
@@ -546,21 +684,24 @@ function privateTestPattern(q){
  return canvas;
 }
 function clearPrivateTest(){clearInterval(inspectorFrames);clearTimeout(inspectorTimer);inspectorFrames=0;inspectorTimer=0;}
-async function startOutput(target,key){
- if(controller.status().phase!=='idle')return;
+async function startOutput(target,key,accountLogin){
+ if(controller.status().phase!=='idle'||outputIntentBusy)return;
  if(target!=='inspector'&&!programReady()){notify('Подождите, пока загрузится графика в программе.',true);return;}
+ outputIntentBusy=true;
  try{
   const quality=outputQuality();
-  if(target!=='inspector'&&mixer.tracks().length)await mixer.unlock().catch(()=>{});
   resizeOutput();
+  if(target==='twitch'&&accountLogin)await mixer.prepareTwitchCues().catch(()=>{});
+  if(target!=='inspector'&&mixer.tracks().length)await mixer.unlock().catch(()=>{});
   const canvas=target==='inspector'?privateTestPattern(quality):program;
   const audio=target==='inspector'?{tracks:()=>[]}:mixer;
-  await controller.start({target,canvas,audio,quality,key});
+  await controller.start({target,canvas,audio,quality,key,accountLogin});
   if(target==='inspector'){
    inspectorTimer=setTimeout(()=>maybeStop('inspector'),60_000);
    notify('Отправляем тестовую заставку. Проверьте сессию в Twitch Inspector.');
   }else notify(target==='twitch'?'Отправляем поток. Статус эфира проверьте в Twitch.':target==='record'?'Запись программы началась.':'Тест запущен. Интернет и Twitch не используются.');
  }catch(error){if(target==='inspector')clearPrivateTest();notify(readable(error),true);}
+ finally{outputIntentBusy=false;if(controller.status().phase==='idle')mixer.finishTwitchCues();}
 }
 async function maybeStop(target){
  const s=controller.status();
@@ -571,7 +712,7 @@ async function maybeStop(target){
    else notify(result?.path?'Сохранено: '+result.path:target==='twitch'?'Отправка остановлена.':target==='inspector'?'Отправка теста завершена. Итог проверьте в Twitch Inspector.':'Тест завершён без ошибок.');
    return;
  }
- if(s.phase!=='idle')return;
+ if(s.phase!=='idle'||outputIntentBusy)return;
  if(target==='twitch'||target==='inspector')showLive(target==='inspector');
  else if(target==='test'&&!native())notify('Тест кодировщика доступен в настольной студии.',true);
  else startOutput(target);
@@ -661,6 +802,15 @@ app.addEventListener('click',e=>{
   case 'connectMic':connectMic();break;
   case 'take':take();break;
   case 'settings':settingsDialog();break;
+  case 'twitchAccount':showTwitchAccount();break;
+  case 'showTwitchAccount':showTwitchAccount($('#liveForm')?.dataset.mode||'twitch');break;
+  case 'useManualTwitch':void showLive($('#liveForm')?.dataset.mode==='inspector',true);break;
+  case 'beginTwitchLogin':void twitchLogin.begin(true).then(()=>$('#openTwitchBrowser')?.focus());break;
+  case 'beginTwitchStreamOnly':void twitchLogin.begin(false).then(()=>$('#openTwitchBrowser')?.focus());break;
+  case 'openTwitchBrowser':void twitchLogin.open().catch(e=>notify(readable(e),true));break;
+  case 'cancelTwitchLogin':void twitchLogin.cancel(false);break;
+  case 'disconnectTwitch':void twitchLogin.cancel(true);break;
+  case 'returnTwitch':returnFromTwitch();break;
   case 'loadLyceum':
   case 'loadLyceumSettings':loadSchoolScenes();break;
   case 'resetBitrate':if(controller.status().phase==='idle'){state.videoBitrate=null;save();renderOutput();settingsDialog();}break;
@@ -715,6 +865,11 @@ app.addEventListener('input',e=>{
 app.addEventListener('change',async e=>{
  const input=e.target;
  if(input.dataset.prop)updateField(input,true);
+ if(input.id==='twitchShowChat'){state.twitchChat=input.checked;save();draw();}
+ if(input.id==='twitchCueVolume'){
+  state.twitchCue=Number.isFinite(input.valueAsNumber)?clamp(Math.round(input.valueAsNumber),0,35):state.twitchCue;
+  input.value=state.twitchCue;save();
+ }
  if(input.id==='qualitySelect'&&controller.status().phase==='idle'&&Object.hasOwn(QUALITY,input.value)){
   state.quality=input.value;save();resizeOutput();notify('Качество: '+QUALITY[state.quality].label+'.');
   if($('#outputBitrate'))$('#outputBitrate').value=outputQuality().videoBitrateKbps;
@@ -807,13 +962,16 @@ app.addEventListener('submit',e=>{
  }
  if(f.id==='liveForm'){
   if(!native()||!f.elements.confirm.checked)return;
-  const key=f.elements.key.value.trim();if(!key)return;
+  const login=f.dataset.login||'';
+  const key=f.elements.key?.value.trim()||'';
+  if(!login&&!key)return;
   const target=f.dataset.mode==='inspector'?'inspector':'twitch';
-  f.elements.key.value='';closeDialog();startOutput(target,key);
+  if(f.elements.key)f.elements.key.value='';
+  closeDialog();void startOutput(target,key,login);
  }
 });
 dialog.addEventListener('click',e=>{if(e.target===dialog)closeDialog();});
-dialog.addEventListener('close',()=>{if(!dialog.open)$('#modalInner').replaceChildren();});
+dialog.addEventListener('close',()=>{if(!dialog.open){if($('#twitchAccountView'))twitchLogin.dismiss();$('#modalInner').replaceChildren();}});
 
 function canvasPoint(e){
  const r=preview.getBoundingClientRect();
@@ -867,3 +1025,5 @@ restoreSceneImages(activeScene(),true);
 if(state.program.id!==state.active)restoreSceneImages(state.scenes.find(s=>s.id===state.program.id),true);
 if(!loaded)save();
 tick();
+
+if(native())void twitchLogin.refresh();

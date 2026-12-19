@@ -358,3 +358,13 @@ dialog::backdrop{background:#0c0c0cb8;backdrop-filter:blur(4px)}
 [data-studio-kit="lyceum34"] #eventStatus:is([data-output="test"],[data-output="inspector"]) i{
  border-radius:1px;background:transparent;border:1px solid #e6e6e6
 }
+
+#twitchAccountView{min-height:84px}
+.twitch-pin{display:flex;justify-content:center;align-items:center;margin:10px 0;padding:13px;border:1px solid var(--line);border-radius:8px;background:#ffffff0b}
+.twitch-pin code{font:700 clamp(18px,4vw,25px)/1.2 var(--code);letter-spacing:.13em;color:#fff;user-select:all;overflow-wrap:anywhere}
+.twitch-steps{font-size:12px;line-height:1.55;padding-inline-start:20px;color:#dedede;margin:6px 0}
+.twitch-account-name{font-size:13px;font-weight:650;margin:9px 0;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:#ffffff0a;overflow-wrap:anywhere}
+.twitch-issue{font-size:12px;color:#ffc8cc;line-height:1.5;margin:6px 0}
+
+/* Keep the original school emblem inside the existing compact title bar. */
+.brand img{object-fit:contain;flex:none}
