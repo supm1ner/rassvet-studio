@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -72,6 +74,7 @@ class MainActivity : Activity() {
     private var camera: Camera2Source? = null
     private var dialog: AlertDialog? = null
     private lateinit var chatInfo: TextView
+    private lateinit var ownKeyButton: Button
     private lateinit var sceneButtons: Map<Scene, Button>
     private var scene = Scene.CAMERA
     private var chatSnapshot = TwitchFeatures.State()
@@ -91,6 +94,21 @@ class MainActivity : Activity() {
         }
     }
 
+    private var publicCode: String? = null
+    private val deviceGrant by lazy {
+        PublicDeviceGrant(
+            { code -> publicCode=code; deviceCodeDialog(code) },
+            { status -> publicCode=null; if(active)details.text=status },
+            { client, room, access, follows, ownKey ->
+                publicCode=null
+                showFollowersOnAir=follows
+                showChatOnAir=true
+                dialog?.dismiss();dialog=null
+                twitch.connect(null,room,access,follows,client,ownKey)
+            },
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
@@ -101,10 +119,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         active = true
+        deviceGrant.resume()
     }
 
     override fun onPause() {
         active = false
+        deviceGrant.pause()
         super.onPause()
     }
 
@@ -120,6 +140,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         stopAll()
         twitch.release()
+        deviceGrant.cancel()
         super.onDestroy()
     }
 
@@ -249,6 +270,8 @@ class MainActivity : Activity() {
             setPadding(0,dp(8),0,0)
         }
         controls.addView(chatInfo)
+        ownKeyButton=button("Получить ключ своего канала",false){ obtainOwnKey() }.apply { visibility=View.GONE }
+        controls.addView(ownKeyButton,LinearLayout.LayoutParams(-1,dp(45)))
         controls.addView(text("При сворачивании приложения или блокировке телефона эфир прекращается.", 11f, soft)
             .apply { setPadding(0, dp(7), 0, 0) })
 
@@ -489,6 +512,79 @@ class MainActivity : Activity() {
             dialog=panel.show()
             return
         }
+        if(state==State.LIVE || state==State.CONNECTING) {
+            AlertDialog.Builder(this).setTitle("Twitch во время эфира")
+                .setMessage("Открытие браузера завершит текущий эфир. Для входа в браузере остановите эфир. Если уже есть токен, возможно ручное подключение в этой панели.")
+                .setPositiveButton("Ручной вход"){_,_->openManualTwitch()}.setNegativeButton("Отмена",null).show()
+            return
+        }
+        if(deviceGrant.isPending && publicCode!=null) {
+            deviceCodeDialog(publicCode!!)
+            return
+        }
+        AlertDialog.Builder(this).setTitle("Подключить Twitch")
+            .setMessage("Обычный вход откроет официальный Twitch в браузере. Вручную вставлять токен не нужно.")
+            .setPositiveButton("Войти в браузере"){_,_->deviceSetup()}
+            .setNeutralButton("Ручной вход"){_,_->openManualTwitch()}.setNegativeButton("Отмена",null).show()
+    }
+
+    private fun deviceSetup() {
+        val fields=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(18),0,dp(18),0) }
+        fun field(title:String):EditText=EditText(this).apply {
+            hint=title;setSingleLine(true);isSaveEnabled=false;importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            fields.addView(this,LinearLayout.LayoutParams(-1,dp(48)))
+        }
+        val client=field("Public Client ID приложения Twitch")
+        val room=field("Канал Twitch").apply { setText("lyceum34_kostroma") }
+        val follows=CheckBox(this).apply {text="Показывать последние подписки в кадре";fields.addView(this)}
+        val owner=CheckBox(this).apply {text="Разрешить заполнить ключ своего канала";fields.addView(this)}
+        fields.addView(text("Client ID — открытый идентификатор Public приложения, не Client Secret. Чат после входа виден в кадре, его можно скрыть.",12f,soft))
+        val form=AlertDialog.Builder(this).setTitle("Вход в Twitch")
+            .setView(ScrollView(this).apply {addView(fields)})
+            .setNegativeButton("Отмена",null).setPositiveButton("Получить код",null).create()
+        dialog=form
+        form.setOnShowListener {
+            form.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val id=DeviceProtocol.client(client.text) ?: return@setOnClickListener run {client.error="Нужен Public Client ID"}
+                val channel=ChatProtocol.login(room.text) ?: return@setOnClickListener run {room.error="Введите название канала"}
+                val wantFollowers=follows.isChecked
+                val wantOwner=owner.isChecked
+                form.dismiss()
+                details.text="Запрашиваем код Twitch…"
+                deviceGrant.start(id,channel,wantFollowers,wantOwner)
+            }
+        }
+        form.show()
+    }
+
+    private fun deviceCodeDialog(code:String) {
+        if(!active)return
+        dialog?.dismiss()
+        dialog=AlertDialog.Builder(this).setTitle("Введите код: $code")
+            .setMessage("Откройте twitch.tv/activate, введите код и подтвердите доступ. Затем вернитесь в Лицей 34 Студия.")
+            .setPositiveButton("Открыть Twitch"){_,_->
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(DeviceProtocol.ACTIVATE))) }
+                    .onFailure { details.text="Откройте twitch.tv/activate самостоятельно." }
+            }
+            .setNegativeButton("Отменить вход"){_,_->deviceGrant.cancel();publicCode=null}
+            .show()
+    }
+
+    private fun obtainOwnKey() {
+        if(!chatSnapshot.canReadOwnKey || state==State.LIVE || state==State.CONNECTING)return
+        dialog=AlertDialog.Builder(this).setTitle("Заполнить ключ своего канала?")
+            .setMessage("Получим ключ только вашего канала Twitch и поместим его в скрытое поле. Эфир не начнётся автоматически.")
+            .setPositiveButton("Получить ключ"){_,_->
+                twitch.readOwnKey{key->
+                    if(active && (state==State.IDLE || state==State.PREVIEW)) {
+                        if(key==null)details.text="Twitch не выдал ключ канала."
+                        else {keyBox.setText(key);details.text="Ключ вставлен. Запуск эфира требует подтверждения."}
+                    }
+                }
+            }.setNegativeButton("Отмена",null).show()
+    }
+
+    private fun openManualTwitch() {
         val fields=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(18),0,dp(18),0) }
         fun field(hintLabel: String, secret: Boolean = false): EditText = EditText(this).apply {
             hint=hintLabel
@@ -549,6 +645,10 @@ class MainActivity : Activity() {
     private fun updateChatInfo() {
         if(!::chatInfo.isInitialized)return
         val ch=chatSnapshot
+        if(::ownKeyButton.isInitialized) {
+            ownKeyButton.visibility=if(ch.canReadOwnKey)View.VISIBLE else View.GONE
+            ownKeyButton.isEnabled=state==State.IDLE || state==State.PREVIEW
+        }
         val notes=mutableListOf(ch.status)
         if(ch.ready&& !showChatOnAir)notes.add("Чат скрыт в видео")
         if(ch.follows.isNotEmpty()&&!showFollowersOnAir)notes.add("Подписки скрыты в видео")

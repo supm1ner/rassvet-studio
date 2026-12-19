@@ -19,8 +19,10 @@ internal class TwitchFeatures(private val show: (State) -> Unit, private val fol
         val lines: List<ChatLine> = emptyList(),
         val follows: List<Follow> = emptyList(),
         val followerStatus: String = "",
+        val canReadOwnKey: Boolean = false,
     )
-    private data class Login(val name: String, val clientId: String, val scopes: Set<String>)
+    private data class Login(val name: String, val id: String, val clientId: String, val scopes: Set<String>)
+    private class Owner(val profile: Login, val token: String)
     private class Config(val name: String, val channel: String, val token: String, val includeFollowers: Boolean)
     private val ui = Handler(Looper.getMainLooper())
     private val client = OkHttpClient.Builder().callTimeout(8, TimeUnit.SECONDS)
@@ -30,23 +32,31 @@ internal class TwitchFeatures(private val show: (State) -> Unit, private val fol
     private val readThread = java.util.concurrent.Executors.newSingleThreadExecutor()
     @Volatile private var generation = 0
     private var socket: WebSocket? = null
+    private var owner: Owner? = null
     private val activeCalls = mutableSetOf<okhttp3.Call>()
     private val lock = Any()
     private var state = State()
     private val loginPattern = Regex("[A-Za-z0-9_-]{10,80}")
     private val idPattern = Regex("[0-9]{1,25}")
 
-    fun connect(name: String, room: String, token: String, showFollowers: Boolean) {
+    fun connect(name: String?, room: String, token: String, showFollowers: Boolean, clientId: String? = null, ownKey: Boolean = false) {
         disconnect()
         val g = generation
-        val args = Config(name, room, token, showFollowers)
         publish(State(channel=room, status="Проверяем доступ Twitch…"))
         readThread.execute {
             val identity = validate(g, token)
             onMain(g) {
-                if (identity == null || identity.name != name || ("chat:read" !in identity.scopes && !args.includeFollowers)) {
-                    disconnect("Twitch не подтвердил логин или доступ chat:read")
+                if (identity == null || (name != null && identity.name != name) ||
+                    (clientId != null && identity.clientId != clientId) ||
+                    (clientId != null && !DeviceProtocol.scopes(showFollowers,ownKey).containsAll(identity.scopes)) ||
+                    ("chat:read" !in identity.scopes && !showFollowers)) {
+                    disconnect("Twitch не подтвердил логин или запрошенный доступ")
                     return@onMain
+                }
+                val args=Config(identity.name,room,token,showFollowers)
+                if(ownKey && identity.name==room && DeviceProtocol.OWNER_KEY in identity.scopes) {
+                    owner=Owner(identity,token)
+                    publish(state.copy(canReadOwnKey=true))
                 }
                 if ("chat:read" in identity.scopes) connectSocket(g, args) else setStatus("Нет chat:read")
                 if (args.includeFollowers) {
@@ -173,7 +183,8 @@ internal class TwitchFeatures(private val show: (State) -> Unit, private val fol
         val cid = result.optString("client_id").takeIf { loginPattern.matches(it) } ?: return null
         if (result.optLong("expires_in", -1L) <= 0) return null
         val array = result.optJSONArray("scopes") ?: return null
-        return Login(name, cid, (0 until minOf(array.length(), 128)).map { array.optString(it) }.toSet())
+        val id=result.optString("user_id").takeIf { idPattern.matches(it) } ?: return null
+        return Login(name, id, cid, (0 until minOf(array.length(), 128)).map { array.optString(it) }.toSet())
     }
 
     private fun request(g: Int, url: String, token: String, clientId: String?): JSONObject? {
@@ -196,6 +207,17 @@ internal class TwitchFeatures(private val show: (State) -> Unit, private val fol
         }.getOrNull()
     }
 
+    fun readOwnKey(done:(String?)->Unit) {
+        val session=owner ?: return
+        val g=generation
+        readThread.execute {
+            val p=session.profile
+            val obj=request(g, "https://api.twitch.tv/helix/streams/key?broadcaster_id=${p.id}",session.token,p.clientId)
+            val key=StreamConfig.key(obj?.optJSONArray("data")?.optJSONObject(0)?.optString("stream_key").orEmpty())
+            onMain(g){done(key)}
+        }
+    }
+
     private fun onMain(g: Int, action: () -> Unit) { ui.post { if (g == generation) action() } }
     private fun setStatus(text: String, ready: Boolean = state.ready) =
         publish(state.copy(status=text,ready=ready,lines=if (ready) state.lines else emptyList()))
@@ -210,6 +232,7 @@ internal class TwitchFeatures(private val show: (State) -> Unit, private val fol
         ui.removeCallbacksAndMessages(null)
         socket?.cancel()
         socket = null
+        owner = null
         client.dispatcher.cancelAll()
         ledger.reset()
         publish(State(status=text))
