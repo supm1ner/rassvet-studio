@@ -61,6 +61,8 @@ struct Active {
     input: Option<SyncSender<Vec<u8>>>,
     writer: Option<JoinHandle<bool>>,
     output: Option<PathBuf>,
+    #[cfg(windows)]
+    key_task: Option<win_key::Task>,
 }
 
 impl Drop for Active {
@@ -76,6 +78,7 @@ impl Drop for Active {
     }
 }
 
+#[cfg(not(windows))]
 fn probe_ffmpeg() -> Option<PathBuf> {
     [
         "/usr/bin/ffmpeg",
@@ -85,6 +88,33 @@ fn probe_ffmpeg() -> Option<PathBuf> {
     .into_iter()
     .map(PathBuf::from)
     .find(|path| path.is_file())
+}
+
+#[cfg(windows)]
+fn probe_ffmpeg() -> Option<PathBuf> {
+    let own=std::env::current_exe().ok()?;
+    let folder=own.parent()?;
+    // Do not execute a PATH/CWD lookalike. The installer or owner places FFmpeg here.
+    [folder.join("ffmpeg.exe"),folder.join("ffmpeg").join("bin").join("ffmpeg.exe")]
+        .into_iter().find(|p| p.is_file())
+}
+
+#[cfg(windows)]
+fn verified_windows_ffmpeg(cmd_path:&Path)->Result<(),String> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    let version=Command::new(cmd_path).args(["-hide_banner","-version"])
+        .creation_flags(CREATE_NO_WINDOW).output()
+        .map_err(|_|"Не удалось проверить FFmpeg. Проверь установленную сборку Windows.")?;
+    // Fail closed on old/unknown OpenSSL-only builds that may not validate hostname.
+    // GnuTLS and SChannel builds perform hostname as well as chain verification.
+    let text=String::from_utf8_lossy(&version.stdout);
+    let known=text.lines().any(|line|line.starts_with("configuration:")
+        && line.split_ascii_whitespace().any(|flag|matches!(flag,"--enable-schannel"|"--enable-gnutls")));
+    if !version.status.success()||!known {
+        return Err("Для Twitch на Windows нужна сборка FFmpeg с GnuTLS или SChannel. Локальная запись доступна.".into());
+    }
+    Ok(())
 }
 
 fn demux(mime: &str) -> Option<&'static str> {
@@ -135,6 +165,16 @@ fn validate(request: &Start) -> Result<(&'static str, u32), String> {
 fn safe_name(value: &str) -> bool {
     if value.len() > 140 || value.starts_with('.') || !value.to_ascii_lowercase().ends_with(".mp4") {
         return false;
+    }
+    #[cfg(windows)]
+    {
+        if value.trim()!=value || value.chars().any(|c| matches!(c,'<'|'>'|'"'|'|'|'?'|'*')) {return false;}
+        let stem=value.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        if matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")
+           || (stem.starts_with("COM")||stem.starts_with("LPT")) &&
+               stem.get(3..).is_some_and(|n| matches!(n,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")) {
+            return false;
+        }
     }
     let mut parts = Path::new(value).components();
     matches!(parts.next(), Some(Component::Normal(_)))
@@ -203,8 +243,13 @@ fn base_args(cmd: &mut Command, request: &Start, source: &str, bitrate: u32) {
     ]);
 }
 
+#[cfg(not(windows))]
+type PreparedKey = File;
+#[cfg(windows)]
+type PreparedKey = win_key::Prepared;
+
 #[cfg(target_os = "linux")]
-fn private_stream_key(cmd: &mut Command, key: &str) -> Result<File, String> {
+fn private_stream_key(cmd: &mut Command, key: &str) -> Result<PreparedKey, String> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
     const CHILD_FD: std::os::fd::RawFd = 197;
@@ -242,10 +287,226 @@ fn private_stream_key(cmd: &mut Command, key: &str) -> Result<File, String> {
     Ok(file)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn private_stream_key(_: &mut Command, _: &str) -> Result<File, String> {
-    Err("В этой сборке защищённый запуск Twitch доступен только на Linux.".into())
+#[cfg(windows)]
+fn private_stream_key(cmd: &mut Command, key: &str) -> Result<PreparedKey, String> {
+    win_key::prepare(cmd,key)
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn private_stream_key(_: &mut Command, _: &str) -> Result<PreparedKey, String> {
+    Err("В этой сборке защищённый запуск Twitch доступен только в Linux и Windows.".into())
+}
+#[cfg(windows)]
+mod win_key {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::{io, thread};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE,
+                    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Security::{GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER},
+        Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW},
+        Storage::FileSystem::{FlushFileBuffers, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND},
+        System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
+                         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT},
+        System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject},
+    };
+
+    const ERROR_TEXT: &str = "Безопасный ввод ключа FFmpeg не сработал. Twitch не запущен.";
+    const TRANSFER_TIMEOUT: Duration = Duration::from_secs(18);
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+    struct Local(*mut c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() { unsafe { LocalFree(self.0); } }
+        }
+    }
+
+    fn user_sid() -> io::Result<String> {
+        unsafe {
+            let mut raw = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let token = OwnedHandle::from_raw_handle(raw);
+            let mut size = 0u32;
+            GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size);
+            if size < size_of::<TOKEN_USER>() as u32 || size > 65536 {
+                return Err(io::Error::last_os_error());
+            }
+            // TokenUser contains a pointer; Vec<u64> preserves the alignment it needs.
+            let mut bytes=vec![0u64; (size as usize).div_ceil(8)];
+            if GetTokenInformation(token.as_raw_handle(),TokenUser,bytes.as_mut_ptr().cast(),size,&mut size)==0 {
+                return Err(io::Error::last_os_error());
+            }
+            let user=&*(bytes.as_ptr() as *const TOKEN_USER);
+            let mut text=null_mut();
+            if ConvertSidToStringSidW(user.User.Sid,&mut text)==0 || text.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let _guard=Local(text.cast());
+            let length=(0..192).find(|i|*text.add(*i)==0).ok_or(io::ErrorKind::InvalidData)?;
+            String::from_utf16(std::slice::from_raw_parts(text,length))
+                .map_err(|_|io::ErrorKind::InvalidData.into())
+        }
+    }
+
+    pub(super) struct Prepared {
+        pipe: OwnedHandle,
+        data: Vec<u8>,
+    }
+    impl Drop for Prepared {
+        fn drop(&mut self) {
+            // The one-shot preset is never written to disk, console or the process command line.
+            self.data.fill(0);
+        }
+    }
+
+    pub(super) fn prepare(cmd: &mut std::process::Command, key: &str) -> Result<Prepared,String> {
+        let sid=user_sid().map_err(|_|ERROR_TEXT)?;
+        if !sid.starts_with("S-") || !sid[2..].bytes().all(|b| b.is_ascii_digit()||b==b'-') {
+            return Err(ERROR_TEXT.into());
+        }
+        let name=format!(r"\\.\pipe\rassvet-ffmpeg-{}",uuid::Uuid::new_v4());
+        let acl=wide(&format!("D:P(A;;GA;;;{sid})"));
+        let named=wide(&name);
+        let mut descriptor=Local(null_mut());
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.as_ptr(),1,&mut descriptor.0,null_mut())==0 {
+                return Err(ERROR_TEXT.into());
+            }
+            let attributes=SECURITY_ATTRIBUTES {
+                nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor:descriptor.0,
+                bInheritHandle:0,
+            };
+            let raw=CreateNamedPipeW(
+                named.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,4096,4096,1000,&attributes,
+            );
+            if raw==INVALID_HANDLE_VALUE || raw.is_null(){return Err(ERROR_TEXT.into());}
+            let pipe=OwnedHandle::from_raw_handle(raw);
+            let data=format!("rtmp_playpath={key}\n").into_bytes();
+            cmd.arg("-fpre").arg(name);
+            Ok(Prepared{pipe,data})
+        }
+    }
+
+    fn event() -> io::Result<OwnedHandle> {
+        let raw=unsafe{CreateEventW(null(),1,0,null())};
+        if raw.is_null(){Err(io::Error::last_os_error())}
+        else {Ok(unsafe{OwnedHandle::from_raw_handle(raw)})}
+    }
+
+    // Drop the OVERLAPPED operation only after the OS has completed it, even on cancellation.
+    fn finish(pipe: HANDLE, ov: &mut OVERLAPPED, deadline: Instant, cancelled: &AtomicBool)
+        -> io::Result<u32>
+    {
+        unsafe {
+            loop {
+                let expired=Instant::now()>=deadline || cancelled.load(Ordering::Acquire);
+                let result=if expired{WAIT_TIMEOUT}else{WaitForSingleObject(ov.hEvent,50)};
+                if result==WAIT_OBJECT_0 {
+                    let mut transferred=0;
+                    return if GetOverlappedResult(pipe,ov,&mut transferred,0)!=0{Ok(transferred)}
+                        else{Err(io::Error::last_os_error())};
+                }
+                if expired || result!=WAIT_TIMEOUT {
+                    let _=CancelIoEx(pipe,ov);
+                    let mut ignored=0;
+                    let _=GetOverlappedResult(pipe,ov,&mut ignored,1);
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+        }
+    }
+
+    impl Prepared {
+        fn transfer(&self,pid:u32,cancelled:&AtomicBool)->io::Result<()> {
+            let deadline=Instant::now()+TRANSFER_TIMEOUT;
+            let pipe=self.pipe.as_raw_handle();
+            unsafe {
+                let connect_event=event()?;
+                let mut connect:OVERLAPPED=zeroed();
+                connect.hEvent=connect_event.as_raw_handle();
+                if ConnectNamedPipe(pipe,&mut connect)==0 {
+                    match GetLastError() {
+                        ERROR_PIPE_CONNECTED=>{},
+                        ERROR_IO_PENDING=>{finish(pipe,&mut connect,deadline,cancelled)?;},
+                        _=>return Err(io::Error::last_os_error()),
+                    }
+                }
+                let mut actual_pid=0;
+                if GetNamedPipeClientProcessId(pipe,&mut actual_pid)==0 || actual_pid!=pid
+                    || cancelled.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+
+                // PIPE_TYPE_MESSAGE + PIPE_WAIT: the whole short preset is a single
+                // message. In particular a private-mode suffix is never a second write.
+                let write_event=event()?;
+                let mut op:OVERLAPPED=zeroed();
+                op.hEvent=write_event.as_raw_handle();
+                let mut count=0u32;
+                let wanted=self.data.len() as u32;
+                if WriteFile(pipe,self.data.as_ptr(),wanted,&mut count,&mut op)==0 {
+                    if GetLastError()!=ERROR_IO_PENDING{return Err(io::Error::last_os_error());}
+                    count=finish(pipe,&mut op,deadline,cancelled)?;
+                }
+                if count!=wanted {return Err(io::ErrorKind::WriteZero.into());}
+
+                // The verified child reads this line, then waits for EOF. Flush
+                // ensures consumption before closing; on shutdown the parent
+                // kills the child first, which also unblocks a pending flush.
+                if FlushFileBuffers(pipe)==0{return Err(io::Error::last_os_error());}
+                Ok(())
+            }
+        }
+
+        pub(super) fn deliver(self,pid:u32)->Result<Task,String> {
+            let cancelled=Arc::new(AtomicBool::new(false));
+            let handle_flag=cancelled.clone();
+            let join=thread::Builder::new().name("rassvet-ffmpeg-local-key".into())
+                .spawn(move || {
+                    let ok=self.transfer(pid,&handle_flag).is_ok();
+                    drop(self); // end of stream for the child's -fpre parser
+                    ok
+                })
+                .map_err(|_|ERROR_TEXT)?;
+            Ok(Task{cancelled,join:Some(join)})
+        }
+    }
+
+    pub(super) struct Task {
+        cancelled:Arc<AtomicBool>,
+        join:Option<thread::JoinHandle<bool>>,
+    }
+    impl Task {
+        pub(super) fn poll(&mut self)->Option<bool>{
+            if self.join.as_ref().is_some_and(|t|t.is_finished()) {
+                return Some(self.join.take().is_some_and(|t|t.join().unwrap_or(false)));
+            }
+            None
+        }
+    }
+    impl Drop for Task {
+        fn drop(&mut self) {
+            self.cancelled.store(true,Ordering::Release);
+            if let Some(t)=self.join.take(){let _=t.join();}
+        }
+    }
+}
+
 
 fn twitch_playpath(mode: Mode, key: &str) -> Result<String, String> {
     if !valid_key(key) {
@@ -264,17 +525,18 @@ fn configure_twitch_output(
     key: &str,
     endpoint: &str,
     host: &str,
-    cafile: &str,
-) -> Result<File, String> {
+    cafile: Option<&Path>,
+) -> Result<PreparedKey, String> {
     // Match Twitch URL semantics and OBS: the flag is part of the stream
     // name sent in the Publish command, not the Connect app/tcUrl.
     let link = twitch_playpath(mode, key)?;
     let credential = private_stream_key(cmd, &link)?;
     cmd.args([
         "-f", "flv", "-flvflags", "no_duration_filesize", "-rw_timeout", "8000000",
-        "-tls_verify", "1", "-verifyhost", host, "-ca_file", cafile,
-        "-rtmp_app", "app", endpoint,
+        "-tls_verify", "1", "-verifyhost", host,
     ]);
+    if let Some(file)=cafile {cmd.arg("-ca_file").arg(file);}
+    cmd.args(["-rtmp_app", "app", endpoint]);
     Ok(credential)
 }
 
@@ -315,16 +577,23 @@ impl Studio {
     }
 
     fn reap(session: &mut Session) {
-        let exited = session
+        #[cfg(windows)]
+        let pipe_failed=session.active.as_mut().and_then(|a|a.key_task.as_mut())
+            .and_then(win_key::Task::poll)==Some(false);
+        #[cfg(not(windows))]
+        let pipe_failed=false;
+        let exited = pipe_failed || session
             .active
             .as_mut()
             .is_some_and(|active| !matches!(active.child.try_wait(), Ok(None)));
         if exited {
             let _ = session.active.take();
             session.status.phase = "failed";
-            session.status.message = Some(
-                "Кодировщик завершился раньше времени. Проверь источник, FFmpeg и сеть, затем попробуй ещё раз.",
-            );
+            session.status.message = Some(if pipe_failed {
+                "Безопасный локальный ввод ключа не сработал. Twitch не запущен."
+            } else {
+                "Кодировщик завершился раньше времени. Проверь источник, FFmpeg и сеть, затем попробуй ещё раз."
+            });
         }
     }
 
@@ -346,6 +615,11 @@ impl Studio {
             return Err("Сначала останови текущую сессию.".into());
         }
         let mut cmd = Command::new(program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
         cmd.env_remove("FFREPORT")
             .env_remove("SSLKEYLOGFILE")
             .stdin(Stdio::piped())
@@ -368,7 +642,14 @@ impl Studio {
                 cmd.args(["-f", "null", "-"]);
             }
             Mode::Twitch | Mode::Inspector => {
-                let cafile = ca_bundle().ok_or("Не найден системный пакет ca-certificates.")?;
+                #[cfg(windows)]
+                verified_windows_ffmpeg(program)?;
+                #[cfg(windows)]
+                let local_ca=program.parent().map(|p|p.join("cacert.pem")).filter(|p|p.is_file());
+                #[cfg(windows)]
+                let cafile=local_ca.as_deref(); // Otherwise FFmpeg's platform trust store.
+                #[cfg(not(windows))]
+                let cafile=Some(Path::new(ca_bundle().ok_or("Не найден системный пакет ca-certificates.")?));
                 let key = request.stream_key.take().ok_or("Нужен ключ Twitch.")?;
                 anonymous_key = Some(configure_twitch_output(
                     &mut cmd, request.mode, &key, TWITCH_RTMPS, TWITCH_HOST, cafile,
@@ -384,6 +665,16 @@ impl Studio {
                 return Err("Не удалось запустить FFmpeg из системной папки.".into());
             }
         };
+        #[cfg(windows)]
+        let key_task=match anonymous_key.map(|key|key.deliver(child.id())).transpose() {
+            Ok(task)=>task,
+            Err(error)=>{
+                let _=child.kill();
+                let _=child.wait();
+                return Err(error);
+            }
+        };
+        #[cfg(not(windows))]
         drop(anonymous_key);
         let Some(mut pipe) = child.stdin.take() else {
             let _ = child.kill();
@@ -425,6 +716,8 @@ impl Studio {
             input: Some(send),
             writer: Some(writer),
             output: local_path,
+            #[cfg(windows)]
+            key_task,
         });
         Ok(session.status.clone())
     }
@@ -708,7 +1001,7 @@ mod tests {
             publisher.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
             base_args(&mut publisher,&request,"webm",700);
             let key_fd=configure_twitch_output(
-                &mut publisher,Mode::Inspector,synthetic_key,&endpoint,"localhost",cert.to_str().unwrap(),
+                &mut publisher,Mode::Inspector,synthetic_key,&endpoint,"localhost",Some(&cert),
             ).unwrap();
             assert!(!publisher.get_args().any(|a| {
                 let v=a.to_string_lossy(); v.contains(synthetic_key)||v.contains(INSPECTOR_SUFFIX)
