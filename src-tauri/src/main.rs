@@ -147,8 +147,8 @@ async fn studio_start_authenticated(
     {
         return Err("Сначала подтвердите канал и режим отправки Twitch.".into());
     }
-    if !cfg!(target_os = "linux") {
-        return Err("Защищённый вывод Twitch пока доступен только в этой сборке для Linux.".into());
+    if !cfg!(any(target_os = "linux", windows)) {
+        return Err("Защищённый вывод Twitch доступен только в Linux и Windows.".into());
     }
     let studio = Arc::clone(studio.inner());
     let auth = Arc::clone(auth.inner());
