@@ -1,0 +1,8 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+linux-x86_64/
+.env
+*.mp4
+*.webm

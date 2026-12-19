@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "local-studio-main",
+  "description": "Locally bundled studio window; no shell, filesystem, HTTP or remote permissions.",
+  "windows": ["main"],
+  "permissions": ["core:event:default"]
+}
