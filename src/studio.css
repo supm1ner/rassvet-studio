@@ -368,3 +368,6 @@ dialog::backdrop{background:#0c0c0cb8;backdrop-filter:blur(4px)}
 
 /* Keep the original school emblem inside the existing compact title bar. */
 .brand img{object-fit:contain;flex:none}
+
+.screen-frame-sink{position:fixed;inset:auto 0 0 auto;width:1px;height:1px;opacity:.01;pointer-events:none;}
+.screen-source-error{font-size:.77rem;line-height:1.45;color:#ffc6cb;}

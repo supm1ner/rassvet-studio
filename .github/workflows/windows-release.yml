@@ -1,0 +1,90 @@
+name: Lyceum Studio Windows installer and portable
+on:
+  workflow_dispatch:
+  push:
+    branches: [lyceum-windows-0.3.4]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check frontend and build native Windows packages
+        run: |
+          npm run check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm install --no-save --package-lock=false @tauri-apps/cli@2.13.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npx --no-install tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test actual windows for portable and installed apps
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = 'src-tauri/target/x86_64-pc-windows-msvc/release'
+          $base = 'rassvet-stream-studio.exe'
+          $exe = (Resolve-Path "$release/$base").Path
+          $setups = @(Get-ChildItem "$release/bundle/nsis/*-setup.exe" -File)
+          if ($setups.Count -ne 1) { throw 'Expected one NSIS setup' }
+          $setup = $setups[0].FullName
+          function Check-X64([string]$Path) {
+            $s=[IO.File]::OpenRead($Path)
+            try {
+              $b=[IO.BinaryReader]::new($s)
+              if ($b.ReadUInt16() -ne 0x5a4d) { throw "Bad MZ: $Path" }
+              $s.Position=0x3c
+              $s.Position=$b.ReadUInt32()
+              if ($b.ReadUInt32() -ne 0x4550 -or $b.ReadUInt16() -ne 0x8664) { throw "Not AMD64 PE: $Path" }
+            } finally { $s.Dispose() }
+          }
+          function Check-Window([string]$Path) {
+            Check-X64 $Path
+            $p=Start-Process -FilePath $Path -WorkingDirectory (Split-Path -Parent $Path) -PassThru
+            try {
+              $end=[DateTime]::UtcNow.AddSeconds(35)
+              do {
+                Start-Sleep -Milliseconds 250
+                $p.Refresh()
+                if ($p.HasExited) { throw "App exited before window: $($p.ExitCode)" }
+                if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -match '34') {
+                  Write-Host "Window opened: $($p.MainWindowTitle) ($Path)"
+                  return
+                }
+              } until ([DateTime]::UtcNow -gt $end)
+              throw "No Studio window: $Path"
+            } finally {
+              if (!$p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
+            }
+          }
+          $temp=Join-Path $env:RUNNER_TEMP 'lyceum-portable'
+          New-Item -ItemType Directory -Force $temp | Out-Null
+          $portable=Join-Path $temp 'Lyceum34-Studio-Portable.exe'
+          Copy-Item $exe $portable
+          Check-Window $portable
+          $dest=Join-Path $env:RUNNER_TEMP 'lyceum-034-installed'
+          $install=Start-Process -FilePath $setup -ArgumentList "/S /D=$dest" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer exit: $($install.ExitCode)" }
+          $installed=Join-Path $dest $base
+          if (!(Test-Path -LiteralPath $installed -PathType Leaf)) { throw 'Installed EXE missing' }
+          Check-Window $installed
+          New-Item -ItemType Directory -Force studio-win-dist | Out-Null
+          Copy-Item $portable studio-win-dist/Lyceum34-Studio-0.3.4-Windows-x64-Portable.exe
+          Copy-Item $setup studio-win-dist/Lyceum34-Studio-0.3.4-Windows-x64-Setup.exe
+          Get-ChildItem studio-win-dist/*.exe -File | ForEach-Object {
+            (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_.Name
+          } | Set-Content -Encoding ascii studio-win-dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lyceum34-Studio-0.3.4-Windows-x64
+          path: studio-win-dist/*
+          if-no-files-found: error
