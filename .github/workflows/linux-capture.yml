@@ -1,0 +1,47 @@
+name: Lyceum Studio Linux capture
+on:
+  push:
+    branches: [lyceum-linux-capture-034]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev xvfb xauth
+          npm run check
+          npm test
+          npm run build
+          cargo build --manifest-path src-tauri/Cargo.toml --release --locked --features custom-protocol
+      - name: Check app startup; package Linux x64
+        run: |
+          set -euo pipefail
+          app=src-tauri/target/release/rassvet-stream-studio
+          test -x "$app"
+          if ldd "$app" | grep 'not found'; then exit 1; fi
+          set +e
+          timeout 8s xvfb-run -a "$app" >"$RUNNER_TEMP/lyceum-start.log" 2>&1
+          rc=$?
+          set -e
+          if test "$rc" != 124; then cat "$RUNNER_TEMP/lyceum-start.log"; exit 1; fi
+          d=Lyceum34-Studio-0.3.4-Linux-x64
+          mkdir -p "$d/linux-x86_64"
+          cp Start-Linux.sh README.md "$d/"
+          install -m 755 "$app" "$d/linux-x86_64/rassvet-stream-studio"
+          tar czf "$d.tar.gz" "$d"
+          sha256sum "$d.tar.gz" > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lyceum34-Studio-0.3.4-Linux-x64
+          path: |
+            Lyceum34-Studio-0.3.4-Linux-x64.tar.gz
+            SHA256SUMS.txt
+          if-no-files-found: error

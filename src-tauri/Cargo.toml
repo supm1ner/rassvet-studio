@@ -1,6 +1,6 @@
 [package]
 name = "rassvet-stream-studio"
-version = "0.3.3"
+version = "0.3.4"
 description = "Lyceum 34 Studio: school scene capture and Twitch RTMPS"
 edition = "2021"
 rust-version = "1.92"

@@ -2,6 +2,7 @@ import {createTwitchAccount} from './twitch-account.js';
 import {createTwitchOverlayState} from './twitch-overlays.js';
 import {W,H,clamp,uuid,clone,TYPES,BITRATE,QUALITY,SCHOOL_QUALITY,PRESETS,newScene,newLayer,readProject,writeProject} from './scene.js';
 import {paint} from './painter.js';
+import {linuxNativeScreen,displayOptions,awaitScreenFrame} from './screen-source.js';
 import {schoolScenes,addMissingSchoolScenes} from './lyceum.js';
 import {lyceumAssetName,fetchLyceumArtwork} from './lyceum-assets.js';
 import {saveImage,loadImage} from './image-store.js';
@@ -107,7 +108,7 @@ const loaded=readProject(localStorage);
 const state={scenes:loaded?.scenes||defaults,customPresets:loaded?.customPresets||[],active:loaded?.active||defaults[0].id,
  schoolMode:loaded?loaded.schoolMode:true,twitchChat:loaded?.twitchChat!==false,twitchCue:loaded?.twitchCue??12,quality:loaded?.quality||SCHOOL_QUALITY,videoBitrate:loaded?.videoBitrate??null,volume:loaded?.volume||{mic:80,screen:75},
  muted:loaded?.muted||{mic:false,screen:false},layer:null,program:null};
-const resources=new Map();
+const resources=new Map(),screenIssues=new Map();
 let programResources=new Map();
 const preview=$('#preview'), program=$('#program'), dialog=$('#modal');
 const mixer=audioMixer(state);
@@ -259,6 +260,7 @@ function renderInspector(){
  const number=(prop,name,min,max)=>`<label class="number-field"><span>${name}</span><input type="number" aria-label="${name}" data-prop="${prop}" min="${min}" max="${max}" step="1" value="${l[prop]}" ${l.locked?'disabled':''}></label>`;
  const media=['camera','capture','screen','media','image'].includes(l.type);
  const connected=resources.has(l.id);
+ const warning=l.type==='screen'?screenIssues.get(l.id):'';
  const actualVideo=resources.get(l.id)?.stream?.getVideoTracks()[0]?.getSettings?.();
  const actualFormat=actualVideo?.width&&actualVideo?.height?
    actualVideo.width+' × '+actualVideo.height+(actualVideo.frameRate?' · '+Math.round(actualVideo.frameRate)+' кадр/с':''):'';
@@ -272,7 +274,7 @@ function renderInspector(){
   ${l.type==='timer'?`<label class="select-field">Режим <select data-prop="timerMode"><option value="countdown" ${l.timerMode!=='clock'?'selected':''}>Обратный отсчёт</option><option value="clock" ${l.timerMode==='clock'?'selected':''}>Текущее время</option></select></label>${l.timerMode!=='clock'?`<div class="extra-fields">${number('timerMinutes','Минут',1,180)}${number('size','Шрифт',16,188)}</div>`:`<div class="extra-fields">${number('size','Шрифт',16,188)}</div>`}<div class="extra-fields">${number('bgOpacity','Фон %',0,100)}<label class="color-field">Цвет<input data-prop="color" type="color" value="${l.color}" ${l.locked?'disabled':''}></label></div>${l.timerMode!=='clock'?`<div class="modal-actions"><button type="button" class="button secondary" id="timerToggle">${l.timerRunning?'Пауза':'Старт'}</button><button type="button" class="button secondary" id="timerReset">Сброс</button></div>`:''}`:''}
   ${l.type==='media'?`<label class="checkbox-field"><input type="checkbox" data-prop="loop" ${l.loop!==false?'checked':''}> Зацикливать видео</label>`:''}
   ${actualFormat?`<p class="info-note" id="actualCaptureFormat">Сигнал устройства: ${esc(actualFormat)}</p>`:''}
-  ${media?`<label class="select-field">Заполнение <select data-prop="fit"><option value="cover" ${l.fit==='cover'?'selected':''}>Обрезать по рамке</option><option value="contain" ${l.fit==='contain'?'selected':''}>Вместить целиком</option></select></label><button class="button secondary asset-button" id="connectAsset" type="button">${svg(data.icon)} ${connected?'Заменить источник':l.type==='image'?'Выбрать изображение':l.type==='media'?'Выбрать видеофайл':l.type==='screen'?'Выбрать экран / окно':l.type==='capture'?'Выбрать карту захвата':'Подключить камеру'}</button>${connected?`<button type="button" id="disconnectAsset" class="link-button">Отключить источник</button>`:''}`:''}`;
+  ${media?`<label class="select-field">Заполнение <select data-prop="fit"><option value="cover" ${l.fit==='cover'?'selected':''}>Обрезать по рамке</option><option value="contain" ${l.fit==='contain'?'selected':''}>Вместить целиком</option></select></label><button class="button secondary asset-button" id="connectAsset" type="button">${svg(data.icon)} ${connected?'Заменить источник':l.type==='image'?'Выбрать изображение':l.type==='media'?'Выбрать видеофайл':l.type==='screen'?'Выбрать экран / окно':l.type==='capture'?'Выбрать карту захвата':'Подключить камеру'}</button>${warning?`<p class="screen-source-error" role="status">${esc(warning)}</p>`:''}${connected?`<button type="button" id="disconnectAsset" class="link-button">Отключить источник</button>`:''}`:''}`;
 }
 function renderMixer(){
  const mic=resources.has('microphone');
@@ -351,6 +353,7 @@ function collectAssets(){
 function scrubResource(resource){
  resource?.stream?.getTracks().forEach(t=>t.stop());
  if(resource?.element?.tagName==='VIDEO')resource.element.srcObject=null;
+ if(resource?.screenSink)resource.element.remove();
  if(resource?.url)URL.revokeObjectURL(resource.url);
  resource?.element?.close?.();
 }
@@ -427,7 +430,7 @@ async function mediaAccess(kind,deviceId='',audioDeviceId=''){
  if(kind!=='screen'&&!media?.getUserMedia)throw Error('Камера, карта захвата или микрофон недоступны на этом устройстве.');
  const armKind=kind==='capture'?'camera':kind;
  if(native())await window.__TAURI__.core.invoke('studio_arm_capture',{kind:armKind});
- if(kind==='screen')return media.getDisplayMedia({video:{frameRate:{ideal:30,max:30}},audio:true});
+ if(kind==='screen')return media.getDisplayMedia(displayOptions(linuxNativeScreen(native())));
  if(kind==='microphone')return media.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:false});
  const isCapture=kind==='capture', q=outputQuality();
  const videoConstraint={
@@ -471,19 +474,41 @@ async function openDevicePicker(l){
 }
 async function connectStream(l,deviceId,audioDeviceId){
  if(captureBusy)return;
- captureBusy=true;let stream=null;
+ const screen=l.type==='screen';
+ captureBusy=true;let stream=null,element=null,screenSink=false;
+ if(screen){screenIssues.delete(l.id);renderInspector();}
  try{
   stream=await mediaAccess(l.type,deviceId??l.deviceId,audioDeviceId??l.audioDeviceId);
-  if(!state.scenes.some(s=>s.layers.some(x=>x.id===l.id))){stream.getTracks().forEach(t=>t.stop());return;}
+  const stillPresent=()=>state.scenes.some(s=>s.layers.some(x=>x.id===l.id));
+  if(!stillPresent())return;
+  element=document.createElement('video');element.playsInline=true;element.autoplay=true;element.muted=true;
+  if(screen){
+    element.className='screen-frame-sink';
+    element.setAttribute('aria-hidden','true');
+    document.body.append(element);
+    screenSink=true;
+  }
+  element.srcObject=stream;
+  if(screen)await awaitScreenFrame(element,stream);
+  else await element.play();
+  if(!stillPresent())return;
   if(deviceId!==undefined)l.deviceId=deviceId;
   if(audioDeviceId!==undefined)l.audioDeviceId=audioDeviceId;
   save();
-  const element=document.createElement('video');element.playsInline=true;element.autoplay=true;element.muted=true;
-  element.srcObject=stream;await element.play();assignAsset(l.id,{element,stream});stream=null;
+  assignAsset(l.id,{element,stream,screenSink});stream=null;element=null;
   renderInspector();renderMixer();renderNames();draw();
-  notify(l.type==='capture'?'Карта захвата подключена.':l.type==='camera'?'Камера подключена.':'Экран подключён.');
- }catch(error){stream?.getTracks().forEach(t=>t.stop());if(error?.name!=='NotAllowedError'&&error?.name!=='AbortError')notify(readable(error),true);}
- finally{captureBusy=false;}
+  notify(l.type==='capture'?'Карта захвата подключена.':l.type==='camera'?'Камера подключена.':linuxNativeScreen(native())?'Экран подключён без системного звука. Примените к программе.':'Экран подключён. Примените к программе.');
+ }catch(error){
+  if(screen){
+   const msg=error?.name==='NotAllowedError'||error?.name==='AbortError'
+    ?'Захват не начался: выбор отменён или экран отклонён системой.':readable(error);
+   screenIssues.set(l.id,msg);renderInspector();notify(msg,true);
+  }else if(error?.name!=='NotAllowedError'&&error?.name!=='AbortError')notify(readable(error),true);
+ }finally{
+  stream?.getTracks().forEach(t=>t.stop());
+  if(element){element.srcObject=null;if(screenSink)element.remove();}
+  captureBusy=false;
+ }
 }
 async function connectMic(){
  if(captureBusy)return;

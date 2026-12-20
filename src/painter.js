@@ -126,10 +126,12 @@ export function paint(canvas,scene,resources,selected,overlay){
    const element=resource?.element,dw=element?.naturalWidth,dh=element?.naturalHeight;
    const withoutLatestDash=!!latest&&l.type==='image'&&l.assetId===lyceumAssetId('live')&&
     l.x===0&&l.y===0&&l.w===W&&l.h===H&&l.opacity===100&&dw>0&&dw*H===dh*W;
+   // An empty screen source must not paint an opaque rectangle over a working source beneath it.
+   const showPlaceholder=l.type!=='screen';
    try {
-    if(!element||!media(c,element,l,withoutLatestDash?{withoutLatestDash}:undefined))placeholder(c,l);
+    if(!element||!media(c,element,l,withoutLatestDash?{withoutLatestDash}:undefined)){if(showPlaceholder)placeholder(c,l);}
     else if(withoutLatestDash)paintLyceumLatestFollower(c,latest);
-   }catch{placeholder(c,l);}
+   }catch{if(showPlaceholder)placeholder(c,l);}
   }
   c.restore();
  }
